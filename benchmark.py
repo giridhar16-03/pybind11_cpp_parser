@@ -1,32 +1,51 @@
 import os
 os.add_dll_directory(r"C:\Users\saite\AppData\Local\Microsoft\WinGet\Packages\BrechtSanders.WinLibs.POSIX.UCRT_Microsoft.Winget.Source_8wekyb3d8bbwe\mingw64\bin")
 
+import gc
+import statistics
 import time
+import pandas as pd
 import fastparser  # type: ignore
-def python_parser_trades(filepath) -> tuple[int, float]:
-    rows = 0
-    total_revenue = 0.0
-    with open(filepath, "r") as f:
-        next(f)
-        for line in f:
-            parts = line.split(",")
-            price = float(parts[2])
-            qty = int(parts[3])
-            total_revenue += price * qty
-            rows += 1
-        return rows, total_revenue
 
-t0 = time.perf_counter()
-py_rows, py_rev = python_parser_trades("trades.csv")
-py_time = time.perf_counter() - t0
-t0 = time.perf_counter()
-cpp_rows, cpp_rev = fastparser.parse_trades("trades.csv")
-cpp_time = time.perf_counter() - t0
-assert py_rows == cpp_rows, "Row count mismatch!"
-print(f"Python: {py_rev} | C++: {cpp_rev} | Diff: {abs(py_rev - cpp_rev)}")
-assert abs(py_rev - cpp_rev) < 1e-2, "Revenue mismatch!"
-print(f"Rows parsed : {cpp_rows:,}")
+FILE = "trades.csv"
+RUNS = 7
+
+def fast_read_csv(filepath):
+    raw = fastparser.read_csv(filepath)
+    cols = {
+        k: pd.Categorical.from_codes(v[1], categories=v[2])
+        if isinstance(v, tuple) and v[0] == "__cat__"
+        else v
+        for k, v in raw.items()
+    }
+    return pd.DataFrame(cols, copy=False)
+
+# Warmup
+df_pd = pd.read_csv(FILE)
+df_cpp = fast_read_csv(FILE)
+
+# Verify correctness
+assert df_pd.shape == df_cpp.shape, f"Shape mismatch: {df_pd.shape} vs {df_cpp.shape}"
+pd_rev = (df_pd["price"] * df_pd["quantity"]).sum()
+cpp_rev = (df_cpp["price"] * df_cpp["quantity"]).sum()
+assert abs(pd_rev - cpp_rev) < 1e-2, f"Revenue mismatch: {pd_rev} vs {cpp_rev}"
+
+def bench(fn):
+    times = []
+    for _ in range(RUNS):
+        gc.collect()
+        t0 = time.perf_counter()
+        res = fn()
+        t1 = time.perf_counter()
+        times.append(t1 - t0)
+        del res
+    return min(times), statistics.median(times)
+
+pd_min, pd_med = bench(lambda: pd.read_csv(FILE))
+cpp_min, cpp_med = bench(lambda: fast_read_csv(FILE))
+
+print(f"Rows parsed   : {len(df_cpp):,}")
 print(f"Total Revenue : ${cpp_rev:,.2f}")
-print(f"Python time : {py_time:,.4f}s")
-print(f"CPP time : {cpp_time:,.4f}s")
-print(f"Speed up : {py_time/cpp_time:,.2f}x")
+print(f"Pandas        : min {pd_min:.4f}s | median {pd_med:.4f}s")
+print(f"fastparser    : min {cpp_min:.4f}s | median {cpp_med:.4f}s")
+print(f"Speedup       : min {pd_min / cpp_min:.2f}x | median {pd_med / cpp_med:.2f}x")
