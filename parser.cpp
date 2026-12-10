@@ -1,5 +1,13 @@
-#define NOMINMAX
-#include <windows.h>
+%%writefile /kaggle/working/parser.cpp
+#ifdef _WIN32
+  #define NOMINMAX
+  #include <windows.h>
+#else
+  #include <fcntl.h>
+  #include <sys/mman.h>
+  #include <sys/stat.h>
+  #include <unistd.h>
+#endif
 
 #include <pybind11/pybind11.h>
 #include <pybind11/numpy.h>
@@ -25,13 +33,15 @@
 namespace py = pybind11;
 
 // ============================================================================
-// Windows Memory-Mapped File (RAII, Unicode-safe, 0-byte safe)
+// Cross-Platform Memory-Mapped File (Windows + Linux/Kaggle)
 // ============================================================================
 struct MappedFile {
-    HANDLE hFile = INVALID_HANDLE_VALUE;
-    HANDLE hMap = nullptr;
     const char* data = nullptr;
     size_t size = 0;
+
+#ifdef _WIN32
+    HANDLE hFile = INVALID_HANDLE_VALUE;
+    HANDLE hMap = nullptr;
 
     explicit MappedFile(const std::filesystem::path& path) {
         hFile = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ,
@@ -65,6 +75,36 @@ struct MappedFile {
         if (hMap) CloseHandle(hMap);
         if (hFile != INVALID_HANDLE_VALUE) CloseHandle(hFile);
     }
+#else
+    int fd = -1;
+
+    explicit MappedFile(const std::filesystem::path& path) {
+        fd = ::open(path.c_str(), O_RDONLY);
+        if (fd < 0)
+            throw std::runtime_error("Cannot open file: " + path.string());
+
+        struct stat st{};
+        if (::fstat(fd, &st) < 0) {
+            ::close(fd);
+            throw std::runtime_error("Cannot get file size: " + path.string());
+        }
+        size = static_cast<size_t>(st.st_size);
+        if (size == 0) return;
+
+        void* mapped = ::mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
+        if (mapped == MAP_FAILED) {
+            ::close(fd);
+            throw std::runtime_error("mmap failed");
+        }
+        ::madvise(mapped, size, MADV_SEQUENTIAL);
+        data = static_cast<const char*>(mapped);
+    }
+
+    ~MappedFile() {
+        if (data && size > 0) ::munmap(const_cast<char*>(data), size);
+        if (fd >= 0) ::close(fd);
+    }
+#endif
 
     MappedFile(const MappedFile&) = delete;
     MappedFile& operator=(const MappedFile&) = delete;
@@ -110,7 +150,6 @@ static inline bool try_parse_int64(std::string_view s, int64_t& out) {
     size_t digits = static_cast<size_t>(end - p);
     if (digits == 0) return false;
 
-    // Fast path for up to 18 digits (guaranteed no int64 overflow)
     if (digits <= 18) {
         int64_t val = 0;
         while (p < end) {
@@ -138,7 +177,6 @@ static inline bool try_parse_double(std::string_view s, double& out) {
     else if (*p == '+') { ++p; }
     if (p >= end) return false;
 
-    // Fast path for standard decimals (e.g., 150.25, -42.005) up to 15 digits
     uint64_t mantissa = 0;
     int total_digits = 0;
     int frac_digits = 0;
@@ -167,7 +205,6 @@ static inline bool try_parse_double(std::string_view s, double& out) {
         return true;
     }
 
-    // Fallback for scientific notation (1.5e-4), inf, or >15 digits
     auto [ptr, ec] = std::from_chars(s.data(), s.data() + n, out);
     return ec == std::errc() && ptr == s.data() + n;
 }
@@ -253,8 +290,6 @@ struct Column {
     std::vector<int64_t> i_data;
     std::vector<double> d_data;
 
-    // String storage: starts in fast categorical mode (int32 codes + deque dict),
-    // automatically falls back to s_data if unique values exceed MAX_CAT_CARDINALITY.
     bool is_categorical = true;
     std::vector<int32_t> cat_codes;
     std::deque<std::string> cat_dict;
@@ -294,7 +329,7 @@ struct Column {
     void push_string(std::string_view sv, bool is_null) {
         if (is_categorical) {
             if (is_null) {
-                cat_codes.push_back(-1); // Pandas categorical NA code
+                cat_codes.push_back(-1);
                 return;
             }
             auto it = cat_map.find(sv);
@@ -309,7 +344,6 @@ struct Column {
                 cat_codes.push_back(id);
                 return;
             }
-            // Too many unique values -> fall back to plain string vector
             materialize_strings();
         }
         if (is_null) s_data.emplace_back();
@@ -614,7 +648,6 @@ py::dict read_csv(const std::filesystem::path& filepath,
                                 }
                             }
                         } else if (all_cat) {
-                            // Merge dictionaries & remap int32 codes
                             columns[c].is_categorical = true;
                             columns[c].cat_codes.resize(total_rows);
                             size_t off = 0;
